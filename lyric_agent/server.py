@@ -178,6 +178,12 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass  # No user queries, lyric text, or credentials in access logs.
 
+    AUDIO_MIMES = {
+        '.m4a': 'audio/mp4', '.mp3': 'audio/mpeg', '.webm': 'audio/webm',
+        '.ogg': 'audio/ogg', '.opus': 'audio/ogg', '.wav': 'audio/wav',
+        '.flac': 'audio/flac', '.aac': 'audio/aac', '.aif': 'audio/aiff', '.aiff': 'audio/aiff',
+    }
+
     STATIC = {'/': ('index.html', 'text/html'), '/app.js': ('app.js', 'text/javascript'),
               '/music-player.mjs': ('music-player.mjs', 'text/javascript'),
               '/youtube-player.mjs': ('youtube-player.mjs', 'text/javascript'),
@@ -229,7 +235,8 @@ class Handler(BaseHTTPRequestHandler):
                                           'transcription': {'available': LISTENER.available, 'model': LISTENER.model,
                                                             'youtube_audio': LISTENER.youtube.enabled,
                                                             'vocals': vocals_available()},
-                                          'dj': {'available': DJ.available},
+                                          'dj': {'available': DJ.available,
+                                                 'youtube_mix': DJ.available and LISTENER.youtube.enabled},
                                           'settings': settings.summary(),
                                           'languages': LANGUAGES, 'lyrics_provider': 'LRCLIB'})
             if route == '/api/music/now':
@@ -249,6 +256,13 @@ class Handler(BaseHTTPRequestHandler):
             if route.startswith('/api/dj/auto/'):
                 data = get_auto_set(ROOT, route.rsplit('/', 1)[-1])
                 return self.respond(200 if data else 404, data or {'error': 'Set not found.'})
+            match = re.fullmatch(r'/api/dj/audio/([a-f0-9]{64})', route)
+            if match:
+                path = DJ.audio_file(match[1])
+                if not path:
+                    return self.respond(404, {'error': 'Temporary audio for this track is no longer on the server (it restarted or expired). Run Auto-DJ again to re-mix.'})
+                mime = self.AUDIO_MIMES.get(path.suffix.lower(), 'application/octet-stream')
+                return self.respond(200, path.read_bytes(), mime)
             match = re.fullmatch(r'/api/dj/sets/([a-f0-9]{16})/t(\d{1,2})\.wav', route)
             if match:
                 path = DJ.transition_file(match[1], match[2])
@@ -325,18 +339,28 @@ class Handler(BaseHTTPRequestHandler):
                 count = body.get('count', DEFAULT_TRACKS)
                 exclude = body.get('exclude') or []
                 append = body.get('append') is True
+                mix = body.get('mix') is True
                 if not genre or len(genre) > 100 or not mood or len(mood) > 100:
                     raise ValueError('Provide a genre and a mood (each under 100 characters).')
                 if type(count) is not int or not MIN_TRACKS <= count <= MAX_TRACKS:
                     raise ValueError(f'Choose between {MIN_TRACKS} and {MAX_TRACKS} songs.')
                 if not isinstance(exclude, list) or len(exclude) > 50:
                     raise ValueError('Invalid exclude list.')
+                if mix:
+                    if append:
+                        raise ValueError('Queuing more tracks is only available in YouTube playlist mode.')
+                    if not DJ.available:
+                        raise Unavailable('Audio mixing needs the optional packages in requirements-dj.txt.')
+                    if not LISTENER.youtube.enabled:
+                        raise Unavailable('YouTube audio mixing is off. Set YOUTUBE_AUDIO_DOWNLOAD=1 in .env and install yt-dlp.')
 
                 def auto_task(emit, gate):
                     playlist = AutoDJAgent(
                         model, VIDEOS, STORE, emit,
                         verify=lambda ids: gate.wait_many(ids, timeout=30),
                     ).run(genre, mood, count=count, exclude=exclude)
+                    if mix:
+                        return DJ.mix_auto_tracks(playlist, LISTENER.youtube, model, emit=emit)
                     return playlist if append else save_auto_set(ROOT, playlist)
 
                 return self.respond(202, {'job_id': start_job(auto_task)})

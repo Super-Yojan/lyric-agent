@@ -7,17 +7,19 @@ under the ignored data folder is derived: analyses and stems (milestone 1) and, 
 plan plus the rendered transition windows (a few seconds of audio each) that the browser
 plays between the untouched originals.
 """
+import hashlib
 import importlib.util
 import json
 import math
 import os
 import re
+import tempfile
 import uuid
 from pathlib import Path
 from ..listen import SHA256, UploadCache
 from . import setagent
 
-AUDIO_SUFFIXES = {'.mp3', '.m4a', '.aac', '.wav', '.flac', '.ogg', '.opus', '.aiff', '.aif'}
+AUDIO_SUFFIXES = {'.mp3', '.m4a', '.aac', '.wav', '.flac', '.ogg', '.opus', '.aiff', '.aif', '.webm'}
 NEEDS = ('numpy', 'scipy', 'librosa', 'soundfile', 'pyloudnorm', 'torch', 'demucs', 'pedalboard')
 SET_ID = re.compile(r'[a-f0-9]{16}')
 XFADE = 0.03  # must match mixer.XFADE
@@ -25,10 +27,10 @@ XFADE = 0.03  # must match mixer.XFADE
 
 class DJUploads(UploadCache):
     """Session-only copies of the user's chosen files, named <sha256><suffix> so decoders
-    that go by extension work. Kept for 8 hours, at most 16 files."""
+    that go by extension work. Kept for 8 hours, at most 24 files."""
 
     def __init__(self):
-        super().__init__(keep=16, ttl=8 * 3600)
+        super().__init__(keep=24, ttl=8 * 3600)
 
     def save(self, stream, length, expected, suffix=''):
         final = super().save(stream, length, expected)
@@ -71,7 +73,7 @@ def playback(plan, offset):
             'b_map': {k: [round(x, 4) for x in v] for k, v in b_map.items()}}
 
 
-def browser_set(set_id, result, timeline, gains_db):
+def browser_set(set_id, result, timeline, gains_db, extra=None):
     """The set as the browser plays it: tracks with gains, untouched spans, transitions."""
     tracks = [dict(t, index=k, gain_db=gains_db[k]) for k, t in enumerate(result['tracks'])]
     spans = []
@@ -86,11 +88,14 @@ def browser_set(set_id, result, timeline, gains_db):
     for k, tr in enumerate(result['transitions']):
         transitions.append(dict(playback(tr['plan'], timeline['offsets'][k]), index=k, strategy=tr['plan']['strategy'],
                                 reason=tr['reason'], audio=f'/api/dj/sets/{set_id}/t{k}.wav'))
-    return {'id': set_id, 'title': result['title'], 'description': result['description'], 'brief': result['brief'],
-            'model': result['model'], 'created': result['created'], 'metrics': result['metrics'],
-            'tokens': result['tokens'], 'seconds': result['seconds'], 'length': round(timeline['length'], 3),
-            'xfade': XFADE, 'target_lufs': timeline.get('target_lufs'), 'tracks': tracks, 'spans': spans,
-            'transitions': transitions}
+    payload = {'id': set_id, 'title': result['title'], 'description': result['description'], 'brief': result['brief'],
+               'model': result['model'], 'created': result['created'], 'metrics': result['metrics'],
+               'tokens': result['tokens'], 'seconds': result['seconds'], 'length': round(timeline['length'], 3),
+               'xfade': XFADE, 'target_lufs': timeline.get('target_lufs'), 'tracks': tracks, 'spans': spans,
+               'transitions': transitions}
+    if extra:
+        payload.update(extra)
+    return payload
 
 
 class DJService:
@@ -118,6 +123,26 @@ class DJService:
         path = self.uploads.save(stream, length, sha, Path(name).suffix)
         self.names[sha] = name
         return path
+
+    def ingest_file(self, path, name=None):
+        """Hash a local temp file and store a session copy in uploads, returning its SHA-256."""
+        path = Path(path)
+        digest = hashlib.sha256()
+        with open(path, 'rb') as handle:
+            for chunk in iter(lambda: handle.read(1 << 20), b''):
+                digest.update(chunk)
+        sha = digest.hexdigest()
+        size = path.stat().st_size
+        label = Path(name or path.name).name[:200]
+        with open(path, 'rb') as handle:
+            self.uploads.save(handle, size, sha, path.suffix)
+        self.names[sha] = label
+        return sha
+
+    def audio_file(self, sha):
+        if not SHA256.fullmatch(sha or ''):
+            raise ValueError('A SHA-256 audio fingerprint is required.')
+        return self.uploads.path(sha)
 
     def _path(self, sha):
         path = self.uploads.path(sha)
@@ -172,7 +197,68 @@ class DJService:
             return self.render(result, analyses, emit)
         return task
 
-    def render(self, result, analyses, emit=lambda event: None):
+    def mix_auto_tracks(self, playlist, youtube_audio, model, emit=lambda event: None):
+        """Download curated YouTube tracks into session temp storage, analyze them, plan
+        clash-free transitions with SetAgent, and render the transition windows."""
+        curated = playlist.get('tracks') or []
+        if len(curated) < 2:
+            raise ValueError('Auto-DJ needs at least 2 songs to mix.')
+        ingested = []  # [(sha, meta)]
+        seen_shas = set()
+        with tempfile.TemporaryDirectory(prefix='lyric-agent-autodj-') as tmp:
+            for i, track in enumerate(curated, 1):
+                emit({'kind': 'progress',
+                      'message': f'Downloading song {i} of {len(curated)}: {track["title"]}…'})
+                try:
+                    downloaded = youtube_audio.fetch(track['video_id'], tmp, track.get('duration') or None)
+                    safe_name = f"{track.get('artist', '')} - {track['title']}".strip(' -') + downloaded.suffix
+                    sha = self.ingest_file(downloaded, safe_name)
+                except ValueError as exc:
+                    emit({'kind': 'notice', 'message': f'Skipped “{track["title"]}” ({exc})'})
+                    continue
+                if sha in seen_shas:
+                    continue
+                seen_shas.add(sha)
+                ingested.append((sha, track))
+        if len(ingested) < 2:
+            raise ValueError('Could not download at least 2 songs to mix. Try another genre or mood.')
+
+        analyses, links = [], []
+        meta_by_sha = {}
+        for i, (sha, track) in enumerate(ingested, 1):
+            emit({'kind': 'progress',
+                  'message': f'Analyzing {i} of {len(ingested)}: {track["title"]} (stems take ~25 s the first time)…'})
+            analysis, link = self._track(
+                sha, lambda msg, idx=i, n=len(ingested), t=track['title']: emit(
+                    {'kind': 'progress', 'message': f'[{idx}/{n}] {t}: {msg}'}))
+            analyses.append(analysis)
+            links.append(link)
+            meta_by_sha[sha] = track
+
+        brief = f"{playlist.get('mood', '')} {playlist.get('genre', '')} set. {playlist.get('description', '')}".strip()[:500]
+        emit({'kind': 'progress', 'message': 'Ordering songs and choosing clash-free DJ transitions…'})
+        result = self.agent(model, analyses, links, emit=emit).run(brief)
+        for t in result['tracks']:
+            sha = t['sha256']
+            meta = meta_by_sha.get(sha) or {}
+            t['duration'] = next(a['duration'] for a in analyses if a['sha256'] == sha)
+            if meta.get('title'):
+                t['title'] = meta['title']
+            if meta.get('artist'):
+                t['artist'] = meta['artist']
+            if meta.get('video_id'):
+                t['video_id'] = meta['video_id']
+            if meta.get('channel'):
+                t['channel'] = meta['channel']
+            if meta.get('reason'):
+                t['reason'] = meta['reason']
+            t['source'] = 'youtube'
+            t['audio'] = f'/api/dj/audio/{sha}'
+            t.pop('path', None)
+        extra = {'kind': 'youtube_mix', 'genre': playlist.get('genre', ''), 'mood': playlist.get('mood', '')}
+        return self.render(result, analyses, emit, extra=extra)
+
+    def render(self, result, analyses, emit=lambda event: None, extra=None):
         """Render every transition window for the browser and save the set."""
         by_sha = {a['sha256']: a for a in analyses}
         ordered = [by_sha[t['sha256']] for t in result['tracks']]
@@ -183,7 +269,7 @@ class DJService:
         render = self._renderer or render_windows
         timeline, gains_db = render(plans, ordered, folder,
                                     lambda k: emit({'kind': 'progress', 'message': f'Rendering transition {k + 1} of {len(plans)}'}))
-        payload = browser_set(set_id, result, timeline, gains_db)
+        payload = browser_set(set_id, result, timeline, gains_db, extra=extra)
         (folder / 'set.json').write_text(json.dumps({'set': payload, 'agent': result}, ensure_ascii=False))
         emit({'kind': 'complete', 'message': 'Set ready', 'tokens': result['tokens'], 'seconds': result['seconds']})
         return payload

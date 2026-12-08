@@ -112,9 +112,13 @@
             <option value="8">8 songs</option>
             <option value="10">10 songs</option>
           </select>
+          <label class="dj-mix-opt" id="dj-auto-mix-wrap">
+            <input type="checkbox" id="dj-auto-mix">
+            <span>Mix audio with AI DJ transitions <small>Beatmatch, bass/harmony swap &amp; echo-out (~30 s/song prep)</small></span>
+          </label>
           <button type="submit" id="dj-auto-start" class="primary" disabled>
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l1.9 5.6L19.5 10l-5.6 1.9L12 17.5l-1.9-5.6L4.5 10l5.6-1.4z"/></svg>
-            Start Auto-DJ
+            <span id="dj-auto-start-label">Start Auto-DJ</span>
           </button>
         </form>
         <div id="dj-auto-set" class="dj-set" hidden>
@@ -144,15 +148,16 @@
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l1.9 5.6L19.5 10l-5.6 1.9L12 17.5l-1.9-5.6L4.5 10l5.6-1.4z"/></svg>
           Plan &amp; mix my set
         </button>
-        <div id="dj-set" class="dj-set" hidden>
-          <h3 id="dj-set-title"></h3>
-          <p id="dj-set-desc" class="hint"></p>
-          <ol id="dj-order" class="dj-order"></ol>
-        </div>
         <details id="dj-saved" class="dj-saved">
           <summary>Saved sets</summary>
           <div id="dj-sets"><p class="hint">No sets yet.</p></div>
         </details>
+      </div>
+
+      <div id="dj-set" class="dj-set" hidden>
+        <h3 id="dj-set-title"></h3>
+        <p id="dj-set-desc" class="hint"></p>
+        <ol id="dj-order" class="dj-order"></ol>
       </div>
     </section>
 

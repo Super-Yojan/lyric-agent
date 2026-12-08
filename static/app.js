@@ -73,7 +73,20 @@ const djFiles=new Map();  // sha256 -> {file,name,state,detail,facts,artifact_id
 let djSet=null,djIndex=-1,djHandoffRun=0,djQueue=Promise.resolve();
 let autoDjSet=null,autoDjIndex=-1,autoDjPlayRun=0;
 const setPlayer=new SetPlayer(state=>{if(source===setPlayer)updatePlayer(state);},{
-  loadTrack:async t=>{const f=djFiles.get(t.sha256)?.file;if(!f)throw Error(`Add “${t.file}” in the DJ tab to play this set.`);return f.arrayBuffer();},
+  loadTrack:async t=>{
+    const f=djFiles.get(t.sha256)?.file;
+    if(f)return f.arrayBuffer();
+    if(t.audio){
+      const r=await fetch(t.audio);
+      if(!r.ok){
+        let err='Could not load track audio.';
+        try{err=(await r.json()).error||err;}catch{}
+        throw Error(err);
+      }
+      return r.arrayBuffer();
+    }
+    throw Error(`Add “${t.file}” in the DJ tab to play this set.`);
+  },
   loadTransition:async url=>{const r=await fetch(url);if(!r.ok)throw Error('A transition could not be loaded.');return r.arrayBuffer();}});
 let source=local;
 const SOURCE_LABEL=new Map([[local,'Your audio'],[youtube,'YouTube'],[musicApp,'Music app'],[setPlayer,'DJ set']]);
@@ -752,20 +765,30 @@ window.addEventListener('beforeunload',()=>{local.clear();youtube.clear();musicA
 
 /* ---------- AI DJ ---------- */
 const djArtifacts=new Map();
+let autoMixInitialized=false;
 const MIX_LABEL={bass_swap:'Bass swap',stem_swap:'Harmony swap',echo_out:'Echo out'};
 async function sha256(file){return [...new Uint8Array(await crypto.subtle.digest('SHA-256',await file.arrayBuffer()))].map(b=>b.toString(16).padStart(2,'0')).join('');}
 function djControls(){
   const entries=[...djFiles.values()],ready=entries.filter(e=>e.state==='ready').length,busy=entries.some(e=>['hashing','uploading','analyzing'].includes(e.state));
   $('dj-plan').disabled=running||!status.dj?.available||!modelInfo('azure')?.available||ready<2||busy||ready>12;
   $('dj-files').disabled=!status.dj?.available||running;
+  const canMix=!!status.dj?.youtube_mix;
+  if(!autoMixInitialized&&status.dj){$('dj-auto-mix').checked=canMix;autoMixInitialized=true;}
+  if(!canMix)$('dj-auto-mix').checked=false;
+  $('dj-auto-mix').disabled=running||!canMix;
+  $('dj-auto-mix-wrap').classList.toggle('disabled',!canMix);
+  const mixing=canMix&&$('dj-auto-mix').checked;
   const canAuto=!running&&!!modelInfo(chosenModel())?.available&&!!status.youtube_configured;
   $('dj-auto-start').disabled=!canAuto||!$('dj-genre').value.trim()||!$('dj-mood').value.trim();
+  $('dj-auto-start-label').textContent=mixing?'Mix Auto-DJ set':'Start Auto-DJ';
   $('dj-genre').disabled=$('dj-mood').disabled=$('dj-count').disabled=running;
   $('dj-auto-prev').disabled=!autoDjSet||autoDjIndex<=0;
   $('dj-auto-next').disabled=!autoDjSet||autoDjIndex>=autoDjSet.tracks.length-1;
   $('dj-auto-more').disabled=!canAuto||!autoDjSet;
   $('dj-auto-note').textContent=!status.youtube_configured?'Open Settings (top right) and add a free YouTube API key to use Auto-DJ.'
-    :'Pick a genre and mood. The DJ agent curates a set of playable YouTube songs and plays them back-to-back automatically.';
+    :mixing?'Pick a genre and mood. The DJ agent finds songs, downloads audio to a temp folder, separates stems, and renders beatmatched, clash-free transitions.'
+    :!canMix?'Pick a genre and mood to play YouTube songs back-to-back. To mix audio with real DJ transitions, install requirements-dj.txt and set YOUTUBE_AUDIO_DOWNLOAD=1 in .env.'
+    :'Pick a genre and mood. Turn on “Mix audio” for beatmatched DJ transitions, or leave it off for instant YouTube playback.';
 }
 function renderDJTracks(){
   $('dj-tracks').replaceChildren(...[...djFiles.entries()].map(([sha,e])=>{
@@ -819,7 +842,7 @@ async function openSet(set){
   renderDJOrder();
   $('dj-marks').replaceChildren(...set.transitions.map(t=>{const m=element('span');m.style.left=`${100*t.start/set.length}%`;m.style.width=`${100*(t.end-t.start)/set.length}%`;m.title=`${MIX_LABEL[t.strategy]}: ${t.reason}`;return m;}));
   $('dj-marks').hidden=false;
-  const missing=set.tracks.filter(t=>!djFiles.get(t.sha256)?.file);
+  const missing=set.tracks.filter(t=>!t.audio&&!djFiles.get(t.sha256)?.file);
   if(missing.length)message(`To play this set, add ${missing.map(t=>`“${t.file}”`).join(', ')} in the DJ tab.`,'info');
   await djHandoff(0);updatePlayer(source.snapshot());
 }
@@ -851,9 +874,11 @@ async function djHandoff(index){
   closeExplain();
   if(data){showArtifact(data);$('kicker').textContent=`AI DJ · ${index+1} of ${n} · ${data.target}`;$('link-video').hidden=true;}
   else{
-    artifact=null;theme(t.title+'\u0000'+t.file);setHeading(t.title,t.file,`AI DJ · ${index+1} of ${n}`);$('timing-status').hidden=true;$('link-video').hidden=true;$('roman-toggle').hidden=true;
-    const box=element('div',null,'notice');box.append(element('h2',t.title),element('p','No saved translation for this song yet. Translate it from the Song tab with this file and its lyrics will follow along in your sets.'));stage(box);
-    $('provenance').textContent='AI DJ · your own audio files · transitions rendered on this computer.';
+    artifact=null;theme(t.title+'\u0000'+(t.artist||t.file));setHeading(t.title,t.artist||t.file,`AI DJ · ${index+1} of ${n}`);$('timing-status').hidden=true;$('link-video').hidden=true;$('roman-toggle').hidden=true;
+    const box=element('div',null,'notice');
+    box.append(element('h2',t.title),element('p',t.reason||(t.source==='youtube'?'Mixed by the AI DJ with beatmatched, vocal-clash-free transitions.':'No saved translation for this song yet. Translate it from the Song tab with this file and its lyrics will follow along in your sets.')));
+    stage(box);
+    $('provenance').textContent=t.source==='youtube'?'AI DJ · YouTube Auto-DJ mix · transitions rendered on this computer.':'AI DJ · your own audio files · transitions rendered on this computer.';
   }
   const box=$('lyric-lines');box.classList.remove('handoff');void box.offsetWidth;box.classList.add('handoff');
 }
@@ -880,6 +905,7 @@ for(const b of document.querySelectorAll('#dj-mode-toggle button')){
 }
 $('dj-genre').addEventListener('input',controls);
 $('dj-mood').addEventListener('input',controls);
+$('dj-auto-mix').addEventListener('change',controls);
 
 function renderAutoDJ(){
   if(!autoDjSet){$('dj-auto-set').hidden=true;djControls();return;}
@@ -967,18 +993,21 @@ $('dj-auto-next').onclick=()=>{if(autoDjSet&&autoDjIndex+1<autoDjSet.tracks.leng
 
 async function runAutoDJ({genre,mood,count,append=false}){
   if(running)return;
+  const mix=!append&&!$('dj-auto-mix').disabled&&$('dj-auto-mix').checked;
   running=true;controls();message();$('run-state').textContent='Running';$('events').replaceChildren(element('li','Submitting request…'));
   const keepPlaying=append&&autoDjSet&&source===youtube&&youtube.snapshot().playing;
   if(!append){
     autoDjSet=null;autoDjIndex=-1;renderAutoDJ();
-    progressView(`${mood} · ${genre}`,`${count} songs`,null,'Auto-DJ',
-      `${modelInfo(chosenModel())?.label||'The DJ agent'} is picking ${count} songs, verifying playable YouTube uploads, and ordering the set.`);
+    if(mix)setPlayer.clear();
+    progressView(`${mood} · ${genre}`,`${count} songs`,null,mix?'Auto-DJ Mix':'Auto-DJ',
+      mix?`${modelInfo(chosenModel())?.label||'The DJ agent'} is curating ${count} songs, downloading audio to a temp folder, separating stems, and rendering beatmatched transitions.`
+        :`${modelInfo(chosenModel())?.label||'The DJ agent'} is picking ${count} songs, verifying playable YouTube uploads, and ordering the set.`);
   }else{
     message(`Finding ${count} more ${mood} ${genre} songs…`,'info');
   }
   const exclude=append&&autoDjSet?autoDjSet.tracks.map(t=>({video_id:t.video_id,title:t.title,artist:t.artist})):[];
   try{
-    const {job_id}=await api('/api/dj/auto',{genre,mood,count,model:chosenModel(),exclude,append});
+    const {job_id}=await api('/api/dj/auto',{genre,mood,count,model:chosenModel(),exclude,append,mix});
     const job=await watchJob(job_id,(event,jobId)=>{
       if(event.kind!=='probe'||!event.videos)return;
       if(keepPlaying){
@@ -990,7 +1019,11 @@ async function runAutoDJ({genre,mood,count,append=false}){
     });
     $('run-state').textContent={complete:'Ready',needs_input:'Try another prompt'}[job.status]||'Failed';
     if(job.status==='complete'){
-      if(append&&autoDjSet){
+      if(job.artifact?.kind==='youtube_mix'){
+        await openSet(job.artifact);
+        await djSavedSets();
+        try{await setPlayer.play();}catch{}
+      }else if(append&&autoDjSet){
         const startAt=autoDjSet.tracks.length;
         autoDjSet={...autoDjSet,tracks:[...autoDjSet.tracks,...job.artifact.tracks]};
         renderAutoDJ();renderAutoDJStage();

@@ -118,6 +118,75 @@ class ServiceTests(unittest.TestCase):
             self.service.get_set('../../etc')
         with self.assertRaises(ValueError):
             self.service.transition_file('0123456789abcdef', '../x')
+        with self.assertRaises(ValueError):
+            self.service.audio_file('not-a-sha')
+
+    def test_mix_auto_tracks_downloads_analyzes_mixes_and_serves_audio(self):
+        fixtures = three_tracks()
+        payloads = {
+            'vid00000001': (b'yt-audio-1', fixtures[0]),
+            'vid00000002': (b'yt-audio-2', fixtures[1]),
+            'vid00000003': (b'yt-audio-3', fixtures[2]),
+        }
+        for data, fixture in payloads.values():
+            self.tracks[hashlib.sha256(data).hexdigest()] = fixture
+
+        class StubYouTubeAudio:
+            def fetch(self, video_id, directory, expected_duration=None):
+                if video_id == 'bad00000000':
+                    raise ValueError('Restricted video.')
+                out = Path(directory) / f'{video_id}.m4a'
+                out.write_bytes(payloads[video_id][0])
+                return out
+
+        playlist = {
+            'genre': 'House', 'mood': 'late-night', 'description': 'Deep grooves.',
+            'tracks': [
+                {'video_id': 'vid00000001', 'title': 'First Cut', 'artist': 'Artist A', 'channel': 'Ch A', 'duration': 200, 'reason': 'Opens warm'},
+                {'video_id': 'bad00000000', 'title': 'Blocked Cut', 'artist': 'Artist X', 'channel': 'Ch X', 'duration': 180, 'reason': 'Skipped'},
+                {'video_id': 'vid00000002', 'title': 'Second Cut', 'artist': 'Artist B', 'channel': 'Ch B', 'duration': 210, 'reason': 'Builds energy'},
+                {'video_id': 'vid00000003', 'title': 'Third Cut', 'artist': 'Artist C', 'channel': 'Ch C', 'duration': 220, 'reason': 'Lands smoothly'},
+            ],
+        }
+        model = Scripted([
+            [('transition_options', {'from_id': 'T1', 'to_id': 'T2'}), ('transition_options', {'from_id': 'T2', 'to_id': 'T3'})],
+            [('choose_transition', {'from_id': 'T1', 'to_id': 'T2', 'option': 1, 'reason': 'smooth beatmatch'}),
+             ('choose_transition', {'from_id': 'T2', 'to_id': 'T3', 'option': 1, 'reason': 'clean handoff'})],
+            [('validate_set', {'order': ['T1', 'T2', 'T3']})],
+            [('save_set', {'title': 'Midnight House', 'description': 'Mixed set.'})],
+        ])
+        events = []
+        out = self.service.mix_auto_tracks(playlist, StubYouTubeAudio(), model, emit=events.append)
+        self.assertEqual(out['kind'], 'youtube_mix')
+        self.assertEqual(out['genre'], 'House')
+        self.assertEqual(out['mood'], 'late-night')
+        self.assertEqual(out['title'], 'Midnight House')
+        self.assertEqual([t['title'] for t in out['tracks']], ['First Cut', 'Second Cut', 'Third Cut'])
+        self.assertEqual([t['artist'] for t in out['tracks']], ['Artist A', 'Artist B', 'Artist C'])
+        self.assertEqual(len(out['transitions']), 2)
+        self.assertTrue(any('Skipped “Blocked Cut”' in e.get('message', '') for e in events if e.get('kind') == 'notice'))
+        for t in out['tracks']:
+            self.assertEqual(t['source'], 'youtube')
+            self.assertEqual(t['audio'], f"/api/dj/audio/{t['sha256']}")
+            self.assertNotIn('path', t)
+            served = self.service.audio_file(t['sha256'])
+            self.assertIsNotNone(served)
+            self.assertEqual(served.suffix, '.m4a')
+
+    def test_mix_auto_tracks_requires_two_downloaded_tracks(self):
+        class FailYouTubeAudio:
+            def fetch(self, video_id, directory, expected_duration=None):
+                raise ValueError('Download failed.')
+
+        playlist = {
+            'genre': 'House', 'mood': 'chill', 'description': 'd',
+            'tracks': [
+                {'video_id': 'vid00000001', 'title': 'A', 'artist': 'X', 'duration': 200, 'reason': 'r'},
+                {'video_id': 'vid00000002', 'title': 'B', 'artist': 'Y', 'duration': 200, 'reason': 'r'},
+            ],
+        }
+        with self.assertRaisesRegex(ValueError, 'at least 2 songs'):
+            self.service.mix_auto_tracks(playlist, FailYouTubeAudio(), None)
 
 
 if __name__ == '__main__':
